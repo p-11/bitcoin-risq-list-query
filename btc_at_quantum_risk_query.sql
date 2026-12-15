@@ -44,8 +44,7 @@ WITH addresses_potentially_exposed_on_spend AS (
   SELECT
     transaction.hash AS transaction_hash,
     output_index AS index,
-    output_address AS address,
-    output.type AS script_type
+    output_address AS address
   FROM
     `bigquery-public-data.crypto_bitcoin.transactions` transaction
   CROSS JOIN
@@ -69,26 +68,25 @@ WITH addresses_potentially_exposed_on_spend AS (
 -- ============================================================================
 -- Purpose: Identify all spent outputs
 -- Details:
---   - Links spending transactions to their corresponding inputs
+--   - Links spending transactions to their corresponding outpoints
+--   - Avoids UNNEST(input.addresses) so spent inputs with empty address arrays
+--     are never dropped and spent multisig inputs do not duplicate join keys
 --   - Maintains the same cutoff constraints for consistency
 -- Output: For each spent output:
 --   - spent_transaction_hash: Hash of the transaction being spent
 --   - spent_output_index: Index of the output being spent
---   - spending_address: Address that spent the output
 spent_outputs AS (
-  SELECT
+  SELECT DISTINCT
     input.spent_transaction_hash AS spent_transaction_hash,
-    input.spent_output_index AS spent_output_index,
-    input_address AS spending_address
+    input.spent_output_index AS spent_output_index
   FROM
     `bigquery-public-data.crypto_bitcoin.transactions` transaction
   CROSS JOIN
     UNNEST(transaction.inputs) AS input
-  CROSS JOIN
-    UNNEST(input.addresses) AS input_address
   WHERE
     transaction.block_timestamp_month <= cutoff_month
     AND transaction.block_number <= cutoff_block
+    AND input.spent_transaction_hash IS NOT NULL
 ),
 
 -- ============================================================================
@@ -104,8 +102,7 @@ spent_outputs AS (
 --   - address: The Bitcoin address that has revealed its public key through any spend
 addresses_exposed_by_spend AS (
   SELECT DISTINCT
-    potential.address,
-    potential.script_type
+    potential.address
   FROM
     addresses_potentially_exposed_on_spend potential
   JOIN
@@ -125,6 +122,8 @@ addresses_exposed_by_spend AS (
 --     2. P2MS (Bare Multi-Signature)
 --     3. P2TR (Pay to Taproot)
 --   - These addresses are quantum-vulnerable from the moment of creation
+--   - Unnesting P2MS addresses here ensures any key exposed inside a bare multisig
+--     is also flagged if it receives funds on a separate single-address output
 --   - Uses same cutoff constraints as other sections
 -- Output: For each output with exposed public key:
 --   - address: The Bitcoin address derived from the exposed public key
@@ -132,8 +131,7 @@ addresses_exposed_by_spend AS (
 --     script types don't have their own address format.
 addresses_exposed_by_script_type AS (
   SELECT DISTINCT
-    output_address AS address,
-    output.type AS script_type
+    output_address AS address
   FROM
     `bigquery-public-data.crypto_bitcoin.transactions` transaction
   CROSS JOIN
@@ -156,14 +154,14 @@ addresses_exposed_by_script_type AS (
 -- Purpose: Create a complete set of all addresses that have exposed public keys
 -- Details:
 --   - Combines addresses from both spend revelation and quantum-vulnerable script types
---   - Uses UNION DISTINCT to ensure no duplicate addresses
+--   - Uses UNION DISTINCT to ensure each exposed address appears once
 --   - Creates final reference list for balance calculation
 -- Output: For each unique exposed address:
---   - address: The Bitcoin address that has exposed its public key (either through spending or P2PK)
+--   - address: The Bitcoin address that has exposed its public key (either through spending or script type)
 quantum_vulnerable_addresses AS (
-  SELECT address, script_type FROM addresses_exposed_by_spend
+  SELECT address FROM addresses_exposed_by_spend
   UNION DISTINCT
-  SELECT address, script_type FROM addresses_exposed_by_script_type
+  SELECT address FROM addresses_exposed_by_script_type
 ),
 
 -- ============================================================================
@@ -171,26 +169,25 @@ quantum_vulnerable_addresses AS (
 -- ============================================================================
 -- Purpose: Find all unspent transaction outputs (UTXOs) within our analysis window
 -- Details:
+--   - Kept at the UTXO level (one row per outpoint) prior to balance summation
+--     so bare M-of-N multisig outputs are not duplicated N times across pubkeys
+--   - Preserves each UTXO's actual locking script_type for accurate breakdowns
 --   - Uses partitioned approach for better performance
---   - Captures all outputs within cutoff constraints
---   - Prepares data for identifying unspent balances
--- Output: For each transaction output:
---   - transaction_hash: Hash of the transaction containing the output
---   - output_index: Position of the output in the transaction (zero-based)
+-- Output: For each unspent transaction output:
 --   - value: Amount of bitcoin in the output (in satoshis)
---   - address: The Bitcoin address controlling this output
+--   - script_type: Locking script type of this unspent output
+--   - addresses: Array of addresses associated with this output
 all_outputs AS (
   SELECT
     transaction.hash AS transaction_hash,
     output_index AS output_index,
     output.value,
-    output_address AS address
+    output.type AS script_type,
+    output.addresses
   FROM
     `bigquery-public-data.crypto_bitcoin.transactions` transaction
   CROSS JOIN
     UNNEST(transaction.outputs) AS output WITH OFFSET AS output_index
-  CROSS JOIN
-    UNNEST(output.addresses) AS output_address
   WHERE
     transaction.block_timestamp_month <= cutoff_month
     AND transaction.block_number <= cutoff_block
@@ -199,7 +196,8 @@ all_outputs AS (
 unspent_outputs AS (
   SELECT
     outputs.value,
-    outputs.address
+    outputs.script_type,
+    outputs.addresses
   FROM
     all_outputs outputs
   LEFT JOIN
@@ -213,40 +211,60 @@ unspent_outputs AS (
 -- ============================================================================
 -- CALCULATE BALANCES FOR EXPOSED ADDRESSES
 -- ============================================================================
--- Purpose: Sum the unspent balances for all addresses with exposed public keys
+-- Purpose: Sum the unspent balances for all exposed outputs without double-counting
 -- Details:
---   - Joins unspent outputs with our list of exposed addresses
---   - Aggregates total balance per address
--- Output: For each exposed address with unspent outputs:
---   - address: The Bitcoin address that has exposed its public key
---   - balance: Total sum of all unspent outputs for this address (in satoshis)
-quantum_vulnerable_addresses_with_metadata AS (
+--   - Single-address UTXOs are joined against the deduplicated exposed address set
+--     and attributed to each UTXO's actual locking script_type (avoiding arbitrary
+--     alphabetical tie-breaking when one key appears across P2PK/P2PKH/P2MS)
+--   - Multi-address bare multisig (P2MS) UTXOs are inherently exposed and counted
+--     exactly once per UTXO under a deterministic sorted composite identifier
+--     ('multisig:<addr1>,<addr2>,...') rather than N times across unnested keys
+-- Output: For each exposed address (or bare multisig keyset) and script type:
+--   - address: The Bitcoin address or canonical bare-multisig keyset identifier
+--   - balance: Total sum of unspent outputs (in satoshis)
+--   - script_type: Locking script type of the unspent outputs
+unspent_exposed_outputs AS (
   SELECT
-    unspent.address,
-    SUM(unspent.value) AS balance,
-    -- Note on final `script_type` selection while aggregating results into final
-    -- list of addresses:
-    -- A single P2PKH-encoded address can in theory appear in multiple categories
-    -- because BigQuery encodes P2PK and P2MS outputs using their P2PKH address
-    -- equivalent. Hence, a single address could be labelled quantum-vulnerable due to
-    -- both P2PKH spends and P2PK/P2MS usage. Since both script types are equally
-    -- valid indicators of quantum vulnerability, we arbitrarily select one
-    -- `script_type` per address using ARRAY_AGG/LIMIT with alphabetical ordering.
-    -- The alphabetical ordering has no special meaning; it's just a stable way to pick one.
-    qva_map.script_type
+    unspent.addresses[SAFE_OFFSET(0)] AS address,
+    unspent.value,
+    unspent.script_type
   FROM
     unspent_outputs AS unspent
-  JOIN (
-    SELECT
-      address,
-      ARRAY_AGG(script_type ORDER BY script_type LIMIT 1)[OFFSET(0)] AS script_type
-    FROM quantum_vulnerable_addresses
-    GROUP BY address
-  ) AS qva_map
-  ON unspent.address = qva_map.address
+  JOIN
+    quantum_vulnerable_addresses AS qva
+    ON unspent.addresses[SAFE_OFFSET(0)] = qva.address
+  WHERE
+    ARRAY_LENGTH(unspent.addresses) = 1
+
+  UNION ALL
+
+  SELECT
+    CONCAT(
+      'multisig:',
+      ARRAY_TO_STRING(
+        ARRAY(SELECT addr FROM UNNEST(unspent.addresses) AS addr ORDER BY addr),
+        ','
+      )
+    ) AS address,
+    unspent.value,
+    unspent.script_type
+  FROM
+    unspent_outputs AS unspent
+  WHERE
+    ARRAY_LENGTH(unspent.addresses) > 1
+    AND unspent.script_type = 'multisig'
+),
+
+quantum_vulnerable_addresses_with_metadata AS (
+  SELECT
+    address,
+    SUM(value) AS balance,
+    script_type
+  FROM
+    unspent_exposed_outputs
   GROUP BY
-    unspent.address,
-    qva_map.script_type
+    address,
+    script_type
 )
 
 -- ============================================================================
